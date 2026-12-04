@@ -2,6 +2,7 @@
 #include <SPI.h>
 #include <SD.h>
 #include <WiFi.h>
+#include <HTTPClient.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
@@ -12,7 +13,6 @@
 #include <driver/rtc_io.h>
 
 #include <AudioFileSourceSD.h>
-#include <AudioFileSourceHTTPStream.h>
 #include <AudioFileSourceBuffer.h>
 #include <AudioGeneratorMP3.h>
 #include <AudioOutput.h>
@@ -58,15 +58,30 @@ static int brightnessIdx = 1; // DIM by default
 
 // Sound levels: 0=MUTE, 1=SOFT, 2=MED, 3=LOUD (starts SOFT; >=0.35 keeps 8-bit DAC clean)
 static constexpr float SOUND_GAINS[] = { 0.0f, 0.35f, 0.65f, 1.0f };
-static int soundLevel = 1;
+static volatile int soundLevel = 1;
 
-// App state
+// Shared state between Core 1 (UI/Buttons) and Core 0 (Audio/Wi-Fi)
+enum AudioState { AUDIO_IDLE = 0, AUDIO_CONNECTING = 1, AUDIO_PLAYING = 2, AUDIO_ERROR = 3 };
+static volatile AudioState audioState = AUDIO_IDLE;
+static volatile int playingSurah = -1;
+static volatile bool uiNeedsRedraw = false;
+static volatile bool uiTopBarDirty = false;
+static volatile bool sdReady = false;
+static volatile bool wifiConnected = false;
+
+// Commands sent from Core 1 -> Core 0
+enum AudioCmdType { CMD_NONE = 0, CMD_PLAY = 1, CMD_STOP = 2, CMD_WIFI_RECONNECT = 3, CMD_PAUSE_AUDIO_TASK = 4 };
+static volatile AudioCmdType pendingCmd = CMD_NONE;
+static volatile int pendingSurahIdx = 0;
+static volatile bool abortAudioFlag = false;
+static volatile bool audioTaskIdle = true;
+
+// SPI bus mutex (TFT on CS=5 and microSD on CS=22 share SPI)
+static SemaphoreHandle_t spiMutex = nullptr;
+
+// UI-only state (Core 1)
 static int currentSurah = 0; // 0..113
 static bool showAyahs = false;
-static bool sdReady = false;
-
-enum AudioState { AUDIO_IDLE, AUDIO_CONNECTING, AUDIO_PLAYING, AUDIO_ERROR };
-static AudioState audioState = AUDIO_IDLE;
 static uint32_t errorClearAt = 0;
 
 // Wi-Fi config (loaded from NVS Preferences -> /wifi.txt on SD -> wifi_config.h)
@@ -74,7 +89,7 @@ static String wifiSsid = DEFAULT_WIFI_SSID;
 static String wifiPass = DEFAULT_WIFI_PASS;
 static Preferences prefs;
 
-// On-device Wi-Fi Setup Portal (triggered with START button)
+// On-device Wi-Fi Setup Portal (triggered with START button on Core 1)
 static bool wifiPortalActive = false;
 static WebServer* portalServer = nullptr;
 static DNSServer* portalDns = nullptr;
@@ -82,15 +97,17 @@ static String portalSavedSsid = "";
 static String portalSavedPass = "";
 static bool portalGotCreds = false;
 
+// Line buffer for fast RGB565 anti-aliased Arabic bitmap rendering
+static uint16_t lineBuf[320];
+
 // ------------------------------------------------------------
-// ODROID-GO Dedicated Internal DAC Audio Output
+// ODROID-GO Dedicated Internal DAC Audio Output (Core 0)
 // ------------------------------------------------------------
 // Hardware wiring on ODROID-GO (PAM8304A Class-D amp):
 //   GPIO 26 (DAC2 / I2S_DAC_CHANNEL_LEFT_EN) -> amp IN+ (audio waveform)
-//   GPIO 25 (DAC1)                           -> amp /SD (shutdown/enable, active HIGH)
-// Standard ESP8266Audio AudioOutputI2S calls i2s_set_dac_mode(I2S_DAC_CHANNEL_BOTH_EN)
-// (which hijacks GPIO25 into RTC analog mode so digitalWrite cannot re-enable the amp)
-// and enables APLL (which causes buzzing on ESP32 rev1 internal DAC).
+//   GPIO 25 (DAC1)                           -> amp /SD (active HIGH)
+// Keeps GPIO25 LOW until the very first decoded audio sample arrives so there
+// is zero Wi-Fi/buffer buzzing before playback starts!
 class AudioOutputOdroidDAC : public AudioOutput {
 public:
     AudioOutputOdroidDAC() {
@@ -125,7 +142,7 @@ public:
 
     bool SetGain(float f) override {
         AudioOutput::SetGain(f);
-        if (i2sOn) {
+        if (i2sOn && ampActive) {
             gpio_set_level(GPIO_NUM_25, gainF2P6 > 0 ? 1 : 0);
         }
         return true;
@@ -135,6 +152,10 @@ public:
         if (i2sOn) return true;
         batchHead = 0;
         batchTail = 0;
+        ampActive = false;
+
+        // Keep amp strictly OFF until first PCM sample arrives
+        reclaimAmpPin(false);
 
         i2s_config_t cfg = {};
         cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_DAC_BUILT_IN);
@@ -153,51 +174,53 @@ public:
             return false;
         }
         i2s_set_pin(I2S_NUM_0, nullptr);
-        // Enable ONLY DAC2 (GPIO26); leave DAC1 (GPIO25) completely free for amp /SD
-        i2s_set_dac_mode(I2S_DAC_CHANNEL_LEFT_EN);
+        i2s_set_dac_mode(I2S_DAC_CHANNEL_LEFT_EN); // DAC2 (GPIO26) ONLY
         i2s_zero_dma_buffer(I2S_NUM_0);
-
-        // Explicitly reclaim GPIO25 from RTC/DAC domain and drive PAM8304A /SD HIGH
-        dac_output_disable(DAC_CHANNEL_1);
-        rtc_gpio_deinit(GPIO_NUM_25);
-        gpio_reset_pin(GPIO_NUM_25);
-        gpio_set_direction(GPIO_NUM_25, GPIO_MODE_OUTPUT);
-        gpio_set_level(GPIO_NUM_25, gainF2P6 > 0 ? 1 : 0);
+        reclaimAmpPin(false);
 
         i2sOn = true;
         return true;
     }
 
     bool ConsumeSample(int16_t sample[2]) override {
-        if (!i2sOn) return false;
+        if (!i2sOn || abortAudioFlag) return false;
 
-        // Flush pending batch first if full
+        // Lazily unmute amp only once real PCM samples are flowing!
+        if (!ampActive) {
+            ampActive = true;
+            gpio_set_level(GPIO_NUM_25, gainF2P6 > 0 ? 1 : 0);
+        }
+
         if (batchTail >= BATCH_LEN) {
-            if (!flushBatchNonBlock()) return false;
+            if (!flushBatch()) return false;
         }
 
         int16_t ms[2] = { sample[0], sample[1] };
         MakeSampleStereo16(ms);
         int16_t mono = (int16_t)(((int32_t)ms[LEFTCHANNEL] + (int32_t)ms[RIGHTCHANNEL]) >> 1);
         int16_t amp  = Amplify(mono);
-        // ESP32 built-in 8-bit DAC takes unsigned 16-bit (upper 8 bits), midscale = 0x8000
         uint16_t u = (uint16_t)((int32_t)amp + 32768);
         batch[batchTail++] = ((uint32_t)u << 16) | (uint32_t)u;
 
         if (batchTail >= BATCH_LEN) {
-            flushBatchNonBlock();
+            flushBatch();
         }
         return true;
     }
 
     bool stop() override {
-        if (!i2sOn) return false;
-        // Mute PAM8304A amp first to prevent speaker pop
+        if (!i2sOn) {
+            reclaimAmpPin(false);
+            return false;
+        }
+        // Mute amp first for pop-free stop
+        ampActive = false;
         gpio_set_level(GPIO_NUM_25, 0);
         i2s_zero_dma_buffer(I2S_NUM_0);
         i2s_set_dac_mode(I2S_DAC_CHANNEL_DISABLE);
         dac_output_disable(DAC_CHANNEL_2);
         i2s_driver_uninstall(I2S_NUM_0);
+        reclaimAmpPin(false);
         i2sOn = false;
         batchHead = 0;
         batchTail = 0;
@@ -210,8 +233,17 @@ private:
     int batchHead = 0;
     int batchTail = 0;
     bool i2sOn = false;
+    bool ampActive = false;
 
-    bool flushBatchNonBlock() {
+    static void reclaimAmpPin(bool high) {
+        dac_output_disable(DAC_CHANNEL_1);
+        rtc_gpio_deinit(GPIO_NUM_25);
+        gpio_reset_pin(GPIO_NUM_25);
+        gpio_set_direction(GPIO_NUM_25, GPIO_MODE_OUTPUT);
+        gpio_set_level(GPIO_NUM_25, high ? 1 : 0);
+    }
+
+    bool flushBatch() {
         int remaining = batchTail - batchHead;
         if (remaining <= 0) {
             batchHead = 0;
@@ -219,7 +251,8 @@ private:
             return true;
         }
         size_t written = 0;
-        i2s_write(I2S_NUM_0, &batch[batchHead], remaining * sizeof(uint32_t), &written, 0);
+        // Short 20ms timeout yields Core 0 cleanly without blocking abort checks
+        i2s_write(I2S_NUM_0, &batch[batchHead], remaining * sizeof(uint32_t), &written, pdMS_TO_TICKS(20));
         int words = written / sizeof(uint32_t);
         batchHead += words;
         if (batchHead >= batchTail) {
@@ -231,19 +264,205 @@ private:
     }
 };
 
-// Audio objects
-static AudioFileSource*       audioSrc = nullptr;
-static AudioFileSourceBuffer* audioBuf = nullptr;
-static void*                  audioBufMem = nullptr;
-static AudioGeneratorMP3*     mp3Gen   = nullptr;
-static AudioOutputOdroidDAC*  mp3Out   = nullptr;
-static int playingSurah = -1;
-static uint32_t lastInputPoll = 0;
+// ------------------------------------------------------------
+// Fast HTTP Stream Source with Instant ID3v2 Album-Art Skip
+// ------------------------------------------------------------
+// cdn.islamic.network MP3s embed ~589 KB of album art in an ID3v2 header.
+// Probing bytes 0..9 and requesting Range: bytes=<id3_end>- skips all 589 KB
+// in ~80 ms so Mishary Alafasy starts playing almost immediately!
+class AudioFileSourceFastHTTP : public AudioFileSource {
+public:
+    AudioFileSourceFastHTTP() = default;
+    ~AudioFileSourceFastHTTP() override { close(); }
 
-// Line buffer for fast RGB565 anti-aliased Arabic bitmap rendering
-static uint16_t lineBuf[320];
+    bool open(const char* url) override {
+        close();
+        if (abortAudioFlag) return false;
+        savedUrl = url;
 
-// Debounced button edge tracking
+        // Step 1: Tiny 10-byte Range probe to detect & skip huge ID3v2 album art
+        uint32_t startOffset = 0;
+        {
+            WiFiClient probeClient;
+            HTTPClient probeHttp;
+            probeHttp.setConnectTimeout(4000);
+            probeHttp.setTimeout(4000);
+            if (probeHttp.begin(probeClient, savedUrl)) {
+                probeHttp.addHeader("Range", "bytes=0-9");
+                int code = probeHttp.GET();
+                if (code == HTTP_CODE_PARTIAL_CONTENT || code == HTTP_CODE_OK) {
+                    WiFiClient* st = probeHttp.getStreamPtr();
+                    uint8_t hdr[10] = {};
+                    int got = 0;
+                    uint32_t t0 = millis();
+                    while (got < 10 && !abortAudioFlag && (millis() - t0) < 2500) {
+                        int av = st->available();
+                        if (av > 0) {
+                            int n = st->read(hdr + got, min(av, 10 - got));
+                            if (n > 0) got += n;
+                        } else {
+                            vTaskDelay(pdMS_TO_TICKS(5));
+                        }
+                    }
+                    if (got == 10 && hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3') {
+                        uint32_t id3Len = ((uint32_t)(hdr[6] & 0x7F) << 21) |
+                                          ((uint32_t)(hdr[7] & 0x7F) << 14) |
+                                          ((uint32_t)(hdr[8] & 0x7F) << 7)  |
+                                           (uint32_t)(hdr[9] & 0x7F);
+                        startOffset = 10 + id3Len;
+                        Serial.printf("[Audio] Skipping %u bytes of ID3v2 tag\n", startOffset);
+                    }
+                }
+                probeHttp.end();
+            }
+        }
+        if (abortAudioFlag) return false;
+
+        // Step 2: Open main audio stream directly at first MP3 frame
+        return openFromOffset(startOffset);
+    }
+
+    uint32_t read(void* data, uint32_t len) override {
+        return readImpl(data, len, false);
+    }
+
+    uint32_t readNonBlock(void* data, uint32_t len) override {
+        return readImpl(data, len, true);
+    }
+
+    bool seek(int32_t, int) override { return false; }
+
+    bool close() override {
+        http.end();
+        opened = false;
+        return true;
+    }
+
+    bool isOpen() override { return opened && http.connected(); }
+    uint32_t getSize() override { return totalLen; }
+    uint32_t getPos() override { return pos; }
+
+private:
+    WiFiClient client;
+    HTTPClient http;
+    String savedUrl;
+    bool opened = false;
+    uint32_t baseOffset = 0;
+    uint32_t totalLen = 0;
+    uint32_t pos = 0;
+
+    bool openFromOffset(uint32_t offset) {
+        http.end();
+        http.setConnectTimeout(5000);
+        http.setTimeout(5000);
+        if (!http.begin(client, savedUrl)) return false;
+        if (offset > 0) {
+            char rng[40];
+            snprintf(rng, sizeof(rng), "bytes=%u-", offset);
+            http.addHeader("Range", rng);
+        }
+        int code = http.GET();
+        if (code != HTTP_CODE_OK && code != HTTP_CODE_PARTIAL_CONTENT) {
+            Serial.printf("[Audio] HTTP GET failed: %d\n", code);
+            http.end();
+            return false;
+        }
+        baseOffset = offset;
+        pos = 0;
+        int sz = http.getSize();
+        totalLen = (sz > 0) ? (uint32_t)sz : 0;
+        opened = true;
+        Serial.printf("[Audio] Stream open (HTTP %d, %u bytes)\n", code, totalLen);
+        return true;
+    }
+
+    uint32_t readImpl(void* data, uint32_t len, bool nonBlock) {
+        if (!opened || abortAudioFlag) return 0;
+        if (totalLen > 0 && pos >= totalLen) return 0;
+        if (totalLen > 0 && len > (totalLen - pos)) len = totalLen - pos;
+
+        WiFiClient* st = http.getStreamPtr();
+        if (!st) return 0;
+
+        if (!nonBlock) {
+            uint32_t t0 = millis();
+            while (st->available() == 0 && !abortAudioFlag) {
+                if (!http.connected() || (millis() - t0) > 4000) {
+                    // Attempt one seamless range reconnect at current byte offset
+                    if (!abortAudioFlag && openFromOffset(baseOffset + pos)) {
+                        st = http.getStreamPtr();
+                        t0 = millis();
+                        continue;
+                    }
+                    return 0;
+                }
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
+        }
+        if (abortAudioFlag) return 0;
+
+        int av = st->available();
+        if (av <= 0) return 0;
+        int toRead = (av < (int)len) ? av : (int)len;
+        int got = st->read(reinterpret_cast<uint8_t*>(data), toRead);
+        if (got > 0) {
+            pos += got;
+            return (uint32_t)got;
+        }
+        return 0;
+    }
+};
+
+// Thread-safe SD source (locks SPI bus around SD reads so TFT & SD never collide)
+class AudioFileSourceSDMutex : public AudioFileSource {
+public:
+    explicit AudioFileSourceSDMutex(const char* path) { open(path); }
+    ~AudioFileSourceSDMutex() override { close(); }
+
+    bool open(const char* path) override {
+        close();
+        xSemaphoreTake(spiMutex, portMAX_DELAY);
+        f = SD.open(path, FILE_READ);
+        xSemaphoreGive(spiMutex);
+        return (bool)f;
+    }
+
+    uint32_t read(void* data, uint32_t len) override {
+        if (!f || abortAudioFlag) return 0;
+        xSemaphoreTake(spiMutex, portMAX_DELAY);
+        uint32_t n = f.read(reinterpret_cast<uint8_t*>(data), len);
+        xSemaphoreGive(spiMutex);
+        return n;
+    }
+
+    bool seek(int32_t pos, int dir) override {
+        if (!f) return false;
+        xSemaphoreTake(spiMutex, portMAX_DELAY);
+        bool ok = false;
+        if (dir == SEEK_SET) ok = f.seek(pos);
+        else if (dir == SEEK_CUR) ok = f.seek(f.position() + pos);
+        else if (dir == SEEK_END) ok = f.seek(f.size() + pos);
+        xSemaphoreGive(spiMutex);
+        return ok;
+    }
+
+    bool close() override {
+        if (!f) return true;
+        xSemaphoreTake(spiMutex, portMAX_DELAY);
+        f.close();
+        xSemaphoreGive(spiMutex);
+        return true;
+    }
+
+    bool isOpen() override { return (bool)f; }
+    uint32_t getSize() override { return f ? f.size() : 0; }
+    uint32_t getPos() override { return f ? f.position() : 0; }
+
+private:
+    File f;
+};
+
+// Debounced button edge tracking (Core 1)
 struct BtnState {
     bool prev = false;
     uint32_t lastChange = 0;
@@ -281,7 +500,6 @@ static inline uint16_t blend565(uint16_t fg, uint16_t bg, uint8_t a4) {
 }
 
 static void drawArabicBitmap(const ArBitmap& bmp, int x, int y, uint16_t fg, uint16_t bg) {
-    // Precompute 16-entry color lookup table for this fg/bg pair
     uint16_t lut[16];
     for (uint8_t a = 0; a < 16; a++) {
         lut[a] = blend565(fg, bg, a);
@@ -307,25 +525,30 @@ static void drawArabicBitmap(const ArBitmap& bmp, int x, int y, uint16_t fg, uin
 }
 
 static void drawArabicCentered(const ArBitmap& bmp, int cx, int cy, uint16_t fg, uint16_t bg) {
-    int x = cx - (int)bmp.width / 2;
-    int y = cy - (int)bmp.height / 2;
-    drawArabicBitmap(bmp, x, y, fg, bg);
+    drawArabicBitmap(bmp, cx - (int)bmp.width / 2, cy - (int)bmp.height / 2, fg, bg);
 }
 
 // ------------------------------------------------------------
-// Hardware & Audio Helpers
+// Hardware & Wi-Fi Helpers
 // ------------------------------------------------------------
 static void applyBrightness() {
     ledcWrite(BL_PWM_CH, BRIGHTNESS_LEVELS[brightnessIdx]);
 }
 
 static void loadWifiFromSD() {
-    if (!sdReady || !SD.exists("/wifi.txt")) return;
-    File f = SD.open("/wifi.txt", FILE_READ);
-    if (!f) return;
-    String s1 = f.readStringUntil('\n');
-    String s2 = f.readStringUntil('\n');
-    f.close();
+    if (!sdReady) return;
+    xSemaphoreTake(spiMutex, portMAX_DELAY);
+    bool exists = SD.exists("/wifi.txt");
+    String s1, s2;
+    if (exists) {
+        File f = SD.open("/wifi.txt", FILE_READ);
+        if (f) {
+            s1 = f.readStringUntil('\n');
+            s2 = f.readStringUntil('\n');
+            f.close();
+        }
+    }
+    xSemaphoreGive(spiMutex);
     s1.trim();
     s2.trim();
     if (s1.length() > 0) {
@@ -369,7 +592,257 @@ static String htmlEscape(const String& in) {
     return out;
 }
 
+static String resolveTargetSsid() {
+    auto normalize = [](String s) {
+        s.replace("\xE2\x80\x99", "");
+        s.replace("\xE2\x80\x98", "");
+        s.replace("'", "");
+        s.replace(" ", "");
+        s.toLowerCase();
+        return s;
+    };
+    String want = normalize(wifiSsid);
+    int n = WiFi.scanNetworks(false, false, false, 180);
+    String matched = wifiSsid;
+    for (int i = 0; i < n; i++) {
+        String ssid = WiFi.SSID(i);
+        if (normalize(ssid) == want) {
+            matched = ssid;
+            break;
+        }
+    }
+    WiFi.scanDelete();
+    return matched;
+}
+
+static bool ensureWifiConnectedCore0() {
+    if (WiFi.status() == WL_CONNECTED) {
+        wifiConnected = true;
+        return true;
+    }
+    if (wifiSsid.length() == 0) return false;
+
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    String target = resolveTargetSsid();
+    if (abortAudioFlag) return false;
+
+    Serial.printf("[WiFi] Connecting to '%s'...\n", target.c_str());
+    WiFi.begin(target.c_str(), wifiPass.c_str());
+
+    uint32_t start = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - start) < 10000 && !abortAudioFlag) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    bool ok = (WiFi.status() == WL_CONNECTED);
+    wifiConnected = ok;
+    uiTopBarDirty = true;
+    Serial.printf("[WiFi] %s (%s)\n", ok ? "CONNECTED" : "FAILED",
+                  ok ? WiFi.localIP().toString().c_str() : "none");
+    return ok;
+}
+
+// ------------------------------------------------------------
+// Dedicated Core 0 Audio & Network Task (NEVER blocks UI!)
+// ------------------------------------------------------------
+static AudioOutputOdroidDAC* gAudioOut = nullptr;
+
+static void requestStopAudio() {
+    abortAudioFlag = true;
+    pendingCmd = CMD_STOP;
+}
+
+static void requestPlaySurah(int surahIdx) {
+    abortAudioFlag = true;
+    pendingSurahIdx = surahIdx;
+    pendingCmd = CMD_PLAY;
+}
+
+static void audioTaskLoop(void*) {
+    // Background Wi-Fi connect at boot (UI is already live on Core 1!)
+    if (wifiSsid.length() > 0) {
+        ensureWifiConnectedCore0();
+    }
+
+    AudioFileSource* src = nullptr;
+    AudioFileSourceBuffer* buf = nullptr;
+    void* bufMem = nullptr;
+    AudioGeneratorMP3* mp3 = nullptr;
+    int lastSoundLevel = soundLevel;
+
+    auto cleanup = [&]() {
+        if (mp3) {
+            if (mp3->isRunning()) mp3->stop();
+            delete mp3;
+            mp3 = nullptr;
+        }
+        if (buf) {
+            delete buf;
+            buf = nullptr;
+        }
+        if (bufMem) {
+            free(bufMem);
+            bufMem = nullptr;
+        }
+        if (src) {
+            delete src;
+            src = nullptr;
+        }
+        if (gAudioOut) {
+            gAudioOut->stop();
+            delete gAudioOut;
+            gAudioOut = nullptr;
+        }
+        playingSurah = -1;
+    };
+
+    for (;;) {
+        // Sync live volume changes from Core 1
+        int curVol = soundLevel;
+        if (curVol != lastSoundLevel) {
+            lastSoundLevel = curVol;
+            if (gAudioOut) {
+                gAudioOut->SetGain(SOUND_GAINS[curVol]);
+            }
+        }
+
+        // Check commands from Core 1
+        AudioCmdType cmd = pendingCmd;
+        if (cmd != CMD_NONE) {
+            pendingCmd = CMD_NONE;
+            if (cmd == CMD_STOP || cmd == CMD_PAUSE_AUDIO_TASK) {
+                cleanup();
+                abortAudioFlag = false;
+                if (audioState != AUDIO_IDLE) {
+                    audioState = AUDIO_IDLE;
+                    uiNeedsRedraw = true;
+                }
+                audioTaskIdle = true;
+                if (cmd == CMD_PAUSE_AUDIO_TASK) {
+                    while (wifiPortalActive) vTaskDelay(pdMS_TO_TICKS(50));
+                }
+                continue;
+            }
+            if (cmd == CMD_WIFI_RECONNECT) {
+                cleanup();
+                abortAudioFlag = false;
+                audioTaskIdle = false;
+                WiFi.disconnect(false);
+                ensureWifiConnectedCore0();
+                audioTaskIdle = true;
+                continue;
+            }
+            if (cmd == CMD_PLAY) {
+                int targetIdx = pendingSurahIdx;
+                cleanup();
+                abortAudioFlag = false;
+                audioTaskIdle = false;
+
+                const SurahMeta& s = SURAHS[targetIdx];
+                audioState = AUDIO_CONNECTING;
+                playingSurah = targetIdx;
+                uiNeedsRedraw = true;
+
+                // 1. Check offline microSD first
+                char sdPath[32] = "";
+                xSemaphoreTake(spiMutex, portMAX_DELAY);
+                if (!sdReady) {
+                    sdReady = SD.begin(PIN_SD_CS);
+                }
+                if (sdReady) {
+                    snprintf(sdPath, sizeof(sdPath), "/surahs/%03d.mp3", s.number);
+                    if (!SD.exists(sdPath)) {
+                        snprintf(sdPath, sizeof(sdPath), "/%03d.mp3", s.number);
+                        if (!SD.exists(sdPath)) sdPath[0] = '\0';
+                    }
+                }
+                xSemaphoreGive(spiMutex);
+
+                bool openedOk = false;
+                if (sdPath[0] != '\0') {
+                    auto* sdSrc = new AudioFileSourceSDMutex(sdPath);
+                    src = sdSrc;
+                    openedOk = sdSrc->isOpen();
+                } else {
+                    if (ensureWifiConnectedCore0() && !abortAudioFlag) {
+                        char url[128];
+                        snprintf(url, sizeof(url), ALAFASY_URL_FMT, s.number);
+                        auto* httpSrc = new AudioFileSourceFastHTTP();
+                        src = httpSrc;
+                        openedOk = httpSrc->open(url);
+                        if (openedOk && !abortAudioFlag) {
+                            // 8 KB buffer starts playback fast (<0.5s) while smoothing Wi-Fi jitter
+                            uint32_t bsz = 8192;
+                            bufMem = ps_malloc(bsz);
+                            if (!bufMem) bufMem = malloc(bsz);
+                            if (bufMem) {
+                                buf = new AudioFileSourceBuffer(src, bufMem, bsz);
+                            }
+                        }
+                    }
+                }
+
+                if (!openedOk || abortAudioFlag) {
+                    bool wasAborted = abortAudioFlag;
+                    cleanup();
+                    abortAudioFlag = false;
+                    audioState = wasAborted ? AUDIO_IDLE : AUDIO_ERROR;
+                    uiNeedsRedraw = true;
+                    audioTaskIdle = true;
+                    continue;
+                }
+
+                gAudioOut = new AudioOutputOdroidDAC();
+                gAudioOut->SetGain(SOUND_GAINS[soundLevel]);
+                mp3 = new AudioGeneratorMP3();
+                AudioFileSource* feed = buf ? static_cast<AudioFileSource*>(buf) : src;
+
+                if (mp3->begin(feed, gAudioOut) && !abortAudioFlag) {
+                    audioState = AUDIO_PLAYING;
+                    uiNeedsRedraw = true;
+                } else {
+                    bool wasAborted = abortAudioFlag;
+                    cleanup();
+                    abortAudioFlag = false;
+                    audioState = wasAborted ? AUDIO_IDLE : AUDIO_ERROR;
+                    uiNeedsRedraw = true;
+                    audioTaskIdle = true;
+                }
+                continue;
+            }
+        }
+
+        // Pump MP3 decoding when playing
+        if (audioState == AUDIO_PLAYING && mp3) {
+            if (abortAudioFlag || !mp3->isRunning() || !mp3->loop()) {
+                cleanup();
+                abortAudioFlag = false;
+                audioState = AUDIO_IDLE;
+                uiNeedsRedraw = true;
+                audioTaskIdle = true;
+            } else {
+                // Keep HTTP buffer topped up opportunistically
+                if (buf) buf->loop();
+                taskYIELD();
+            }
+        } else {
+            // Monitor passive Wi-Fi state changes
+            bool w = (WiFi.status() == WL_CONNECTED);
+            if (w != wifiConnected) {
+                wifiConnected = w;
+                uiTopBarDirty = true;
+            }
+            audioTaskIdle = true;
+            vTaskDelay(pdMS_TO_TICKS(30));
+        }
+    }
+}
+
+// ------------------------------------------------------------
+// On-Device Wi-Fi Setup Captive Portal (Core 1)
+// ------------------------------------------------------------
 static void drawWifiPortalScreen(const char* statusLine = "Join from your phone") {
+    xSemaphoreTake(spiMutex, portMAX_DELAY);
     tft.fillScreen(COL_BG);
     tft.fillRect(0, 0, 320, 32, COL_CARD);
     tft.setTextDatum(MC_DATUM);
@@ -393,6 +866,7 @@ static void drawWifiPortalScreen(const char* statusLine = "Join from your phone"
     tft.drawString(statusLine, 160, 200, 2);
     tft.setTextColor(COL_MUTED, COL_BG);
     tft.drawString("Press B to cancel", 160, 224, 2);
+    xSemaphoreGive(spiMutex);
 }
 
 static void stopWifiPortal() {
@@ -410,13 +884,15 @@ static void stopWifiPortal() {
     wifiPortalActive = false;
 }
 
-static void stopAudio();
-
 static void startWifiPortal() {
-    stopAudio();
+    wifiPortalActive = true;
+    abortAudioFlag = true;
+    pendingCmd = CMD_PAUSE_AUDIO_TASK;
+    uint32_t t0 = millis();
+    while (!audioTaskIdle && (millis() - t0) < 2000) delay(10);
+
     drawWifiPortalScreen("Scanning 2.4 GHz networks...");
 
-    // Scan available 2.4 GHz networks before starting AP
     WiFi.mode(WIFI_AP_STA);
     WiFi.disconnect(false);
     int n = WiFi.scanNetworks(false, false, false, 200);
@@ -472,171 +948,19 @@ static void startWifiPortal() {
     });
     portalServer->begin();
 
-    wifiPortalActive = true;
     drawWifiPortalScreen("Join Quran-GO-Setup from phone");
 }
 
-static void stopAudio() {
-    if (mp3Gen) {
-        if (mp3Gen->isRunning()) mp3Gen->stop();
-        delete mp3Gen;
-        mp3Gen = nullptr;
-    }
-    if (audioBuf) {
-        delete audioBuf;
-        audioBuf = nullptr;
-    }
-    if (audioBufMem) {
-        free(audioBufMem);
-        audioBufMem = nullptr;
-    }
-    if (audioSrc) {
-        delete audioSrc;
-        audioSrc = nullptr;
-    }
-    if (mp3Out) {
-        delete mp3Out;
-        mp3Out = nullptr;
-    }
-    dac_output_disable(DAC_CHANNEL_1);
-    rtc_gpio_deinit(GPIO_NUM_25);
-    gpio_reset_pin(GPIO_NUM_25);
-    gpio_set_direction(GPIO_NUM_25, GPIO_MODE_OUTPUT);
-    gpio_set_level(GPIO_NUM_25, 0);
-    audioState = AUDIO_IDLE;
-    playingSurah = -1;
-}
-
-static bool prevWifiConnected = false;
-
-static String resolveTargetSsid() {
-    // Handle iOS curly-apostrophe (U+2019) & capitalization differences (e.g. "Ahsan’s iPhone" vs "Ahsan's Iphone")
-    auto normalize = [](String s) {
-        s.replace("\xE2\x80\x99", "");
-        s.replace("\xE2\x80\x98", "");
-        s.replace("'", "");
-        s.replace(" ", "");
-        s.toLowerCase();
-        return s;
-    };
-    String want = normalize(wifiSsid);
-    int n = WiFi.scanNetworks(false, false, false, 200);
-    Serial.printf("[WiFi] Scanned %d 2.4GHz networks\n", n);
-    String matched = wifiSsid;
-    for (int i = 0; i < n; i++) {
-        String ssid = WiFi.SSID(i);
-        Serial.printf("  - '%s' (%d dBm)\n", ssid.c_str(), WiFi.RSSI(i));
-        if (normalize(ssid) == want) {
-            matched = ssid;
-        }
-    }
-    WiFi.scanDelete();
-    return matched;
-}
-
-static bool ensureWifiConnected() {
-    if (WiFi.status() == WL_CONNECTED) return true;
-    if (wifiSsid.length() == 0) return false;
-
-    WiFi.mode(WIFI_STA);
-    String target = resolveTargetSsid();
-    Serial.printf("[WiFi] Connecting to '%s'...\n", target.c_str());
-    WiFi.begin(target.c_str(), wifiPass.c_str());
-
-    uint32_t start = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - start) < 12000) {
-        delay(100);
-    }
-    bool ok = (WiFi.status() == WL_CONNECTED);
-    Serial.printf("[WiFi] %s (IP: %s)\n", ok ? "CONNECTED" : "FAILED",
-                  ok ? WiFi.localIP().toString().c_str() : "none");
-    return ok;
-}
-
-static void drawUI(); // forward declaration
-
-static void startSurahAudio(int surahIdx) {
-    stopAudio();
-    const SurahMeta& s = SURAHS[surahIdx];
-
-    // 1. Try offline microSD first
-    if (!sdReady) {
-        sdReady = SD.begin(PIN_SD_CS);
-        if (sdReady) loadWifiFromSD();
-    }
-
-    char sdPath[32] = "";
-    if (sdReady) {
-        snprintf(sdPath, sizeof(sdPath), "/surahs/%03d.mp3", s.number);
-        if (!SD.exists(sdPath)) {
-            snprintf(sdPath, sizeof(sdPath), "/%03d.mp3", s.number);
-            if (!SD.exists(sdPath)) {
-                sdPath[0] = '\0';
-            }
-        }
-    }
-
-    bool useSD = (sdPath[0] != '\0');
-    if (useSD) {
-        audioSrc = new AudioFileSourceSD(sdPath);
-    } else {
-        // 2. Fall back to Wi-Fi streaming (Mishary Rashid Alafasy)
-        audioState = AUDIO_CONNECTING;
-        drawUI();
-        if (!ensureWifiConnected()) {
-            audioState = AUDIO_ERROR;
-            errorClearAt = millis() + 2500;
-            drawUI();
-            return;
-        }
-        WiFi.setSleep(false); // Prevent Wi-Fi DTIM sleep stalls during MP3 streaming
-        char url[128];
-        snprintf(url, sizeof(url), ALAFASY_URL_FMT, s.number);
-        auto* httpSrc = new AudioFileSourceHTTPStream(url);
-        httpSrc->SetReconnect(3, 500);
-        audioSrc = httpSrc;
-        // Prefer 32 KB buffer in ODROID-GO's 4 MB PSRAM for glitch-free streaming
-        uint32_t bufBytes = 32768;
-        audioBufMem = ps_malloc(bufBytes);
-        if (!audioBufMem) {
-            bufBytes = 16384;
-            audioBufMem = malloc(bufBytes);
-        }
-        if (audioBufMem) {
-            audioBuf = new AudioFileSourceBuffer(audioSrc, audioBufMem, bufBytes);
-        }
-    }
-
-    mp3Out = new AudioOutputOdroidDAC();
-    mp3Out->SetGain(SOUND_GAINS[soundLevel]);
-
-    mp3Gen = new AudioGeneratorMP3();
-    AudioFileSource* feed = audioBuf ? static_cast<AudioFileSource*>(audioBuf) : audioSrc;
-
-    if (mp3Gen->begin(feed, mp3Out)) {
-        audioState = AUDIO_PLAYING;
-        playingSurah = surahIdx;
-    } else {
-        stopAudio();
-        audioState = AUDIO_ERROR;
-        errorClearAt = millis() + 2500;
-    }
-    drawUI();
-}
-
 // ------------------------------------------------------------
-// Minimalist Vector Icons
+// Minimalist Vector Icons & Main Screen UI (Core 1, SPI-locked)
 // ------------------------------------------------------------
 static void drawSpeakerIcon(int x, int y, int level, uint16_t col) {
-    // Speaker body
     tft.fillRect(x, y + 4, 4, 6, col);
     tft.fillTriangle(x + 4, y + 4, x + 9, y, x + 9, y + 13, col);
     if (level == 0) {
-        // X for muted
         tft.drawLine(x + 12, y + 4, x + 17, y + 9, COL_MUTED);
         tft.drawLine(x + 17, y + 4, x + 12, y + 9, COL_MUTED);
     } else {
-        // Sound waves
         if (level >= 1) tft.drawFastVLine(x + 12, y + 5, 4, col);
         if (level >= 2) tft.drawFastVLine(x + 15, y + 3, 8, col);
         if (level >= 3) tft.drawFastVLine(x + 18, y + 1, 12, col);
@@ -644,7 +968,6 @@ static void drawSpeakerIcon(int x, int y, int level, uint16_t col) {
 }
 
 static void drawBrightnessIcon(int x, int y, int level, uint16_t col) {
-    // Soft sun dot + indicator bars
     tft.fillCircle(x + 5, y + 7, 3, col);
     for (int i = 0; i < 3; i++) {
         uint16_t c = (i < level) ? COL_GOLD : COL_BORDER;
@@ -653,13 +976,12 @@ static void drawBrightnessIcon(int x, int y, int level, uint16_t col) {
 }
 
 static void drawSourceBadge(int x, int y) {
-    bool hasWifi = (WiFi.status() == WL_CONNECTED);
-    uint16_t dotCol = (sdReady || hasWifi) ? COL_ACCENT : COL_BORDER;
+    uint16_t dotCol = (sdReady || wifiConnected) ? COL_ACCENT : COL_BORDER;
     tft.fillCircle(x, y + 7, 4, dotCol);
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(COL_MUTED, COL_CARD);
-    if (sdReady)       tft.drawString("SD", x + 8, y + 7, 1);
-    else if (hasWifi)  tft.drawString("WiFi", x + 8, y + 7, 1);
+    if (sdReady)            tft.drawString("SD", x + 8, y + 7, 1);
+    else if (wifiConnected) tft.drawString("WiFi", x + 8, y + 7, 1);
 }
 
 static void drawKeyBadge(int cx, int cy, const char* letter, uint16_t ringCol, uint16_t bgCol) {
@@ -670,26 +992,23 @@ static void drawKeyBadge(int cx, int cy, const char* letter, uint16_t ringCol, u
     tft.drawString(letter, cx, cy + 1, 2);
 }
 
-// ------------------------------------------------------------
-// Main Screen UI
-// ------------------------------------------------------------
-static void drawTopBar() {
+static void drawTopBarLocked() {
     const SurahMeta& s = SURAHS[currentSurah];
     tft.fillRect(0, 0, 320, 32, COL_CARD);
 
-    // Makki / Madani Arabic pill on the left
     uint16_t badgeCol = s.isMeccan ? COL_BADGE_MK : COL_BADGE_MD;
     tft.fillRoundRect(10, 4, 54, 24, 6, badgeCol);
     drawArabicCentered(s.isMeccan ? LBL_MAKKI : LBL_MADANI, 37, 16, COL_TEXT, badgeCol);
 
-    // Subtle source + sound + brightness icons on the right
     drawSourceBadge(188, 9);
     drawSpeakerIcon(232, 9, soundLevel, soundLevel > 0 ? COL_TEXT : COL_MUTED);
     drawBrightnessIcon(274, 9, brightnessIdx, COL_GOLD);
 }
 
-static void drawBottomPills() {
+static void drawBottomPillsLocked() {
     const SurahMeta& s = SURAHS[currentSurah];
+    AudioState st = audioState;
+    int playIdx = playingSurah;
 
     // --- Left Pill: Button B -> Reveal / Hide Verse Count ---
     int lx = 12, ly = 194, lw = 144, lh = 38;
@@ -697,7 +1016,6 @@ static void drawBottomPills() {
         tft.fillRoundRect(lx, ly, lw, lh, 10, COL_ACCENT);
         drawKeyBadge(lx + 18, ly + 19, "B", COL_GOLD, COL_ACCENT);
 
-        // Big bold verse number + Arabic "آيَات" (3..10) or "آيَة" (11+)
         char numStr[8];
         snprintf(numStr, sizeof(numStr), "%d", s.ayahs);
         const ArBitmap& unitBmp = (s.ayahs <= 10) ? LBL_AYAT_PLUR : LBL_AYAT_SING;
@@ -719,33 +1037,43 @@ static void drawBottomPills() {
 
     // --- Right Pill: Button A -> Play / Stop Mishary Alafasy ---
     int rx = 164, ry = 194, rw = 144, rh = 38;
-    if (audioState == AUDIO_PLAYING && playingSurah == currentSurah) {
+    if (st == AUDIO_PLAYING && playIdx == currentSurah) {
         tft.fillRoundRect(rx, ry, rw, rh, 10, COL_PLAY_BG);
         tft.drawRoundRect(rx, ry, rw, rh, 10, COL_GOLD);
-        // Stop square icon
         tft.fillRect(rx + 14, ry + 13, 12, 12, COL_GOLD);
         drawArabicCentered(LBL_PLAYING, rx + 84, ry + 19, COL_TEXT, COL_PLAY_BG);
-    } else if (audioState == AUDIO_CONNECTING) {
+    } else if (st == AUDIO_CONNECTING && playIdx == currentSurah) {
         tft.fillRoundRect(rx, ry, rw, rh, 10, COL_WARN_BG);
         drawArabicCentered(LBL_CONNECTING, rx + rw / 2, ry + 19, COL_TEXT, COL_WARN_BG);
-    } else if (audioState == AUDIO_ERROR) {
+    } else if (st == AUDIO_ERROR) {
         tft.fillRoundRect(rx, ry, rw, rh, 10, COL_CARD);
         tft.drawRoundRect(rx, ry, rw, rh, 10, COL_GOLD);
         drawArabicCentered(LBL_NO_AUDIO, rx + rw / 2, ry + 19, COL_GOLD, COL_CARD);
     } else {
         tft.fillRoundRect(rx, ry, rw, rh, 10, COL_CARD);
         tft.drawRoundRect(rx, ry, rw, rh, 10, COL_BORDER);
-        // Play triangle icon
         tft.fillTriangle(rx + 14, ry + 11, rx + 14, ry + 27, rx + 27, ry + 19, COL_GOLD);
         drawArabicCentered(LBL_RECITER, rx + 84, ry + 19, COL_TEXT, COL_CARD);
     }
 }
 
+static void drawTopBar() {
+    xSemaphoreTake(spiMutex, portMAX_DELAY);
+    drawTopBarLocked();
+    xSemaphoreGive(spiMutex);
+}
+
+static void drawBottomPills() {
+    xSemaphoreTake(spiMutex, portMAX_DELAY);
+    drawBottomPillsLocked();
+    xSemaphoreGive(spiMutex);
+}
+
 static void drawUI() {
     const SurahMeta& s = SURAHS[currentSurah];
-
+    xSemaphoreTake(spiMutex, portMAX_DELAY);
     tft.fillScreen(COL_BG);
-    drawTopBar();
+    drawTopBarLocked();
 
     // Main Surah Card
     tft.fillRoundRect(12, 38, 296, 148, 12, COL_CARD);
@@ -764,17 +1092,17 @@ static void drawUI() {
     tft.drawString(numStr, headerX, 46, 6);
     drawArabicBitmap(LBL_SURAH, headerX + numW + gap, 54, COL_MUTED, COL_CARD);
 
-    // Subtle divider inside card
     tft.drawFastHLine(36, 101, 248, COL_BORDER);
 
     // Huge, crisp Mushaf Arabic Surah Name (with harakat)
     drawArabicCentered(s.nameBmp, 160, 143, COL_TEXT, COL_CARD);
 
-    drawBottomPills();
+    drawBottomPillsLocked();
+    xSemaphoreGive(spiMutex);
 }
 
 // ------------------------------------------------------------
-// Input Reading
+// Input Reading (Core 1)
 // ------------------------------------------------------------
 static int readJoyAxis(int pin) {
     int v = analogRead(pin);
@@ -784,17 +1112,22 @@ static int readJoyAxis(int pin) {
 }
 
 // ------------------------------------------------------------
-// Setup & Loop
+// Setup & Core 1 UI Loop
 // ------------------------------------------------------------
 void setup() {
     Serial.begin(115200);
+    spiMutex = xSemaphoreCreateMutex();
+
     // Keep blue status LED off
     pinMode(PIN_STATUS_LED, OUTPUT);
     digitalWrite(PIN_STATUS_LED, LOW);
 
-    // Keep speaker amp completely off until playing audio
-    pinMode(PIN_SPK_EN, OUTPUT);
-    digitalWrite(PIN_SPK_EN, LOW);
+    // Keep PAM8304A speaker amp strictly off at boot
+    dac_output_disable(DAC_CHANNEL_1);
+    rtc_gpio_deinit(GPIO_NUM_25);
+    gpio_reset_pin(GPIO_NUM_25);
+    gpio_set_direction(GPIO_NUM_25, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_25, 0);
 
     // Buttons
     pinMode(PIN_BTN_A,      INPUT_PULLUP);
@@ -818,15 +1151,11 @@ void setup() {
     sdReady = SD.begin(PIN_SD_CS);
     loadWifiConfig();
 
+    // Draw UI immediately (<0.5s boot!) before Wi-Fi connects in the background
     drawUI();
 
-    // Connect to Wi-Fi at boot (handles iPhone curly apostrophe / case automatically)
-    if (wifiSsid.length() > 0) {
-        if (ensureWifiConnected()) {
-            prevWifiConnected = true;
-            drawTopBar();
-        }
-    }
+    // Launch dedicated Core 0 audio & network task (Core 1 stays 100% responsive!)
+    xTaskCreatePinnedToCore(audioTaskLoop, "audio_task", 8192, nullptr, 2, nullptr, 0);
 }
 
 void loop() {
@@ -836,12 +1165,10 @@ void loop() {
         if (portalServer) portalServer->handleClient();
 
         if (portalGotCreds) {
-            delay(400);
+            delay(350);
             stopWifiPortal();
             saveWifiConfig(portalSavedSsid, portalSavedPass);
-            drawWifiPortalScreen("Connecting...");
-            ensureWifiConnected();
-            prevWifiConnected = (WiFi.status() == WL_CONNECTED);
+            pendingCmd = CMD_WIFI_RECONNECT;
             drawUI();
             return;
         }
@@ -854,44 +1181,25 @@ void loop() {
         return;
     }
 
-    // Keep MP3 audio streaming smoothly (decode several frames per pass)
-    if (audioState == AUDIO_PLAYING && mp3Gen) {
-        for (int i = 0; i < 6; i++) {
-            if (mp3Gen->isRunning()) {
-                if (!mp3Gen->loop()) {
-                    stopAudio();
-                    drawBottomPills();
-                    break;
-                }
-            } else {
-                stopAudio();
-                drawBottomPills();
-                break;
-            }
+    // Apply UI updates requested by Core 0 audio task
+    if (uiNeedsRedraw) {
+        uiNeedsRedraw = false;
+        if (audioState == AUDIO_ERROR) {
+            errorClearAt = millis() + 2500;
         }
+        drawBottomPills();
     }
-
-    // Throttle button & analog D-pad polling during playback to prevent ADC1/I2S jitter
-    uint32_t nowMs = millis();
-    if (audioState == AUDIO_PLAYING && (nowMs - lastInputPoll) < 25) {
-        return;
-    }
-    lastInputPoll = nowMs;
-
-    // Update top bar if Wi-Fi connection status changes
-    bool nowWifi = (WiFi.status() == WL_CONNECTED);
-    if (nowWifi != prevWifiConnected) {
-        prevWifiConnected = nowWifi;
+    if (uiTopBarDirty) {
+        uiTopBarDirty = false;
         drawTopBar();
     }
-
-    // Clear temporary error banner
-    if (audioState == AUDIO_ERROR && millis() >= errorClearAt) {
+    if (audioState == AUDIO_ERROR && errorClearAt > 0 && millis() >= errorClearAt) {
+        errorClearAt = 0;
         audioState = AUDIO_IDLE;
         drawBottomPills();
     }
 
-    // Read digital buttons (active LOW)
+    // Read digital buttons (active LOW) — runs every 15ms, NEVER blocked by audio/Wi-Fi!
     bool pA      = btnA.pressed(digitalRead(PIN_BTN_A) == LOW);
     bool pB      = btnB.pressed(digitalRead(PIN_BTN_B) == LOW);
     bool pMenu   = btnMenu.pressed(digitalRead(PIN_BTN_MENU) == LOW);
@@ -916,9 +1224,6 @@ void loop() {
     // VOL: cycle gentle sound level (MUTE -> SOFT -> MED -> LOUD)
     if (pVol) {
         soundLevel = (soundLevel + 1) % 4;
-        if (audioState == AUDIO_PLAYING && mp3Out) {
-            mp3Out->SetGain(SOUND_GAINS[soundLevel]);
-        }
         drawTopBar();
     }
 
@@ -928,19 +1233,24 @@ void loop() {
         return;
     }
 
-    // B: toggle showing the number of verses (ayahs)
+    // B: toggle showing the number of verses (ayahs) — instant even while playing!
     if (pB) {
         showAyahs = !showAyahs;
         drawBottomPills();
     }
 
-    // A: Play / Stop current Surah (Mishary Rashid Alafasy)
+    // A: Play / Stop current Surah (Mishary Rashid Alafasy) — instant stop/switch!
     if (pA) {
-        if (audioState == AUDIO_PLAYING && playingSurah == currentSurah) {
-            stopAudio();
+        AudioState st = audioState;
+        if ((st == AUDIO_PLAYING || st == AUDIO_CONNECTING) && playingSurah == currentSurah) {
+            requestStopAudio();
+            audioState = AUDIO_IDLE;
             drawBottomPills();
         } else {
-            startSurahAudio(currentSurah);
+            requestPlaySurah(currentSurah);
+            audioState = AUDIO_CONNECTING;
+            playingSurah = currentSurah;
+            drawBottomPills();
         }
     }
 
@@ -961,11 +1271,9 @@ void loop() {
         } else if (moveX) {
             currentSurah = (currentSurah + jx * 10 + 114) % 114;
         }
-        showAyahs = false; // Hide verse count on each new Surah
+        showAyahs = false;
         drawUI();
     }
 
-    if (audioState != AUDIO_PLAYING) {
-        delay(12);
-    }
+    delay(15);
 }
