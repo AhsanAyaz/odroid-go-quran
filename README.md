@@ -19,7 +19,7 @@ A calm, kid-friendly Quran Surah explorer & Mishary Rashid Alafasy audio player 
 | **`B`** | Show / Hide number of verses (ayahs) |
 | **`MENU`** | Instant screen OFF / ON toggle (audio-only mode) |
 | **`SELECT`** | Cycle brightness (`OFF` → `DIM` → `LOW` → `MED`) |
-| **`VOL`** | Cycle volume (`MUTE` → `SOFT` → `MED` → `LOUD`) |
+| **`VOL`** | Cycle volume (`MUTE` + 5 granular levels `1`–`5`) |
 | **`START`** | Open on-device Wi-Fi Setup Portal (`Quran-GO-Setup`) |
 
 ## Build & Flash

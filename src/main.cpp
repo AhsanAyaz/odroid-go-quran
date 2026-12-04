@@ -33,6 +33,7 @@ static constexpr int PIN_JOY_X      = 34; // Analog: >3000 Left, 1200..2800 Righ
 static constexpr int PIN_JOY_Y      = 35; // Analog: >3000 Up,   1200..2800 Down
 static constexpr int PIN_SPK_EN     = 25;
 static constexpr int PIN_SPK_DAC    = 26;
+static constexpr int PIN_BATT_ADC   = 36; // Built-in 1:1 battery voltage divider (Vbat = 2 * Vadc)
 static constexpr int PIN_STATUS_LED = 2;
 
 static constexpr int BL_PWM_CH      = 1;
@@ -49,6 +50,7 @@ static constexpr uint16_t COL_BADGE_MK   = 0x2328; // Muted teal (Makki)
 static constexpr uint16_t COL_BADGE_MD   = 0x4A69; // Muted amber (Madani)
 static constexpr uint16_t COL_PLAY_BG    = 0x1B87; // Soft forest green (playing)
 static constexpr uint16_t COL_WARN_BG    = 0x5246; // Soft warm ochre (connecting)
+static constexpr uint16_t COL_BATT_LOW   = 0xC248; // Soft coral red (low battery)
 
 TFT_eSPI tft = TFT_eSPI();
 
@@ -56,9 +58,14 @@ TFT_eSPI tft = TFT_eSPI();
 static constexpr uint8_t BRIGHTNESS_LEVELS[] = { 0, 14, 34, 78 };
 static int brightnessIdx = 1; // DIM by default
 
-// Sound levels: 0=MUTE, 1=SOFT, 2=MED, 3=LOUD (starts SOFT; >=0.35 keeps 8-bit DAC clean)
-static constexpr float SOUND_GAINS[] = { 0.0f, 0.35f, 0.65f, 1.0f };
-static volatile int soundLevel = 1;
+// 5 granular logarithmic volume levels + MUTE (tailored to ODROID-GO PAM8304A amp)
+static constexpr float SOUND_GAINS[] = { 0.00f, 0.06f, 0.13f, 0.24f, 0.45f, 0.80f };
+static constexpr int SOUND_LEVEL_COUNT = sizeof(SOUND_GAINS) / sizeof(SOUND_GAINS[0]);
+static volatile int soundLevel = 2; // Start at Level 2/5 (gentle soft volume)
+
+// Battery state (polled once every 30s on Core 1 -> ~0% CPU overhead)
+static int batteryPct = 100;
+static uint32_t lastBatteryRead = 0;
 
 // Shared state between Core 1 (UI/Buttons) and Core 0 (Audio/Wi-Fi)
 enum AudioState { AUDIO_IDLE = 0, AUDIO_CONNECTING = 1, AUDIO_PLAYING = 2, AUDIO_PAUSED = 3, AUDIO_ERROR = 4 };
@@ -115,7 +122,7 @@ public:
         hertz = 44100;
         bps = 16;
         channels = 2;
-        SetGain(0.35f);
+        SetGain(SOUND_GAINS[2]);
     }
     ~AudioOutputOdroidDAC() override {
         stop();
@@ -142,9 +149,12 @@ public:
     }
 
     bool SetGain(float f) override {
+        if (f < 0.0f) f = 0.0f;
+        if (f > 1.0f) f = 1.0f;
+        gainQ10 = (int32_t)(f * 1024.0f + 0.5f);
         AudioOutput::SetGain(f);
         if (i2sOn && ampActive && !paused) {
-            gpio_set_level(GPIO_NUM_25, gainF2P6 > 0 ? 1 : 0);
+            gpio_set_level(GPIO_NUM_25, gainQ10 > 0 ? 1 : 0);
         }
         return true;
     }
@@ -162,7 +172,7 @@ public:
         } else {
             dac_output_enable(DAC_CHANNEL_2);
             i2s_set_dac_mode(I2S_DAC_CHANNEL_LEFT_EN);
-            reclaimAmpPin(ampActive && gainF2P6 > 0);
+            reclaimAmpPin(ampActive && gainQ10 > 0);
             i2s_start(I2S_NUM_0);
             Serial.println("[Audio] RESUMED");
         }
@@ -219,7 +229,7 @@ public:
         // Lazily unmute amp only once real PCM samples are flowing!
         if (!ampActive) {
             ampActive = true;
-            gpio_set_level(GPIO_NUM_25, gainF2P6 > 0 ? 1 : 0);
+            gpio_set_level(GPIO_NUM_25, gainQ10 > 0 ? 1 : 0);
         }
 
         if (batchTail >= BATCH_LEN) {
@@ -228,9 +238,11 @@ public:
 
         int16_t ms[2] = { sample[0], sample[1] };
         MakeSampleStereo16(ms);
-        int16_t mono = (int16_t)(((int32_t)ms[LEFTCHANNEL] + (int32_t)ms[RIGHTCHANNEL]) >> 1);
-        int16_t amp  = Amplify(mono);
-        uint16_t u = (uint16_t)((int32_t)amp + 32768);
+        int32_t mono = ((int32_t)ms[LEFTCHANNEL] + (int32_t)ms[RIGHTCHANNEL]) >> 1;
+        int32_t scaled = (mono * gainQ10) >> 10;
+        if (scaled < -32767) scaled = -32767;
+        else if (scaled > 32767) scaled = 32767;
+        uint16_t u = (uint16_t)(scaled + 32768);
         batch[batchTail++] = ((uint32_t)u << 16) | (uint32_t)u;
 
         if (batchTail >= BATCH_LEN) {
@@ -267,6 +279,7 @@ private:
     bool i2sOn = false;
     bool ampActive = false;
     bool paused = false;
+    volatile int32_t gainQ10 = 133;
 
     static void reclaimAmpPin(bool high) {
         dac_output_disable(DAC_CHANNEL_1);
@@ -696,7 +709,9 @@ static void requestPlaySurah(int surahIdx) {
 static void audioTaskLoop(void*) {
     // Background Wi-Fi connect at boot (UI is already live on Core 1!)
     if (wifiSsid.length() > 0) {
-        ensureWifiConnectedCore0();
+        if (ensureWifiConnectedCore0()) {
+            WiFi.setSleep(true); // Save ~30-40% idle power until audio streams
+        }
     }
 
     AudioFileSource* src = nullptr;
@@ -727,6 +742,9 @@ static void audioTaskLoop(void*) {
             gAudioOut->stop();
             delete gAudioOut;
             gAudioOut = nullptr;
+        }
+        if (WiFi.status() == WL_CONNECTED) {
+            WiFi.setSleep(true); // Re-enable Wi-Fi modem sleep when not streaming
         }
         playingSurah = -1;
     };
@@ -800,6 +818,7 @@ static void audioTaskLoop(void*) {
                     openedOk = sdSrc->isOpen();
                 } else {
                     if (ensureWifiConnectedCore0() && !abortAudioFlag) {
+                        WiFi.setSleep(false); // Low-latency Wi-Fi while streaming MP3
                         char url[128];
                         snprintf(url, sizeof(url), ALAFASY_URL_FMT, s.number);
                         auto* httpSrc = new AudioFileSourceFastHTTP();
@@ -858,8 +877,10 @@ static void audioTaskLoop(void*) {
                 audioTaskIdle = true;
             } else if (audioPaused) {
                 if (gAudioOut) gAudioOut->setPaused(true);
+                if (WiFi.status() == WL_CONNECTED) WiFi.setSleep(true);
                 vTaskDelay(pdMS_TO_TICKS(25));
             } else {
+                if (WiFi.status() == WL_CONNECTED) WiFi.setSleep(false);
                 if (gAudioOut) gAudioOut->setPaused(false);
                 if (!mp3->isRunning() || !mp3->loop()) {
                     cleanup();
@@ -1002,24 +1023,55 @@ static void startWifiPortal() {
 // ------------------------------------------------------------
 // Minimalist Vector Icons & Main Screen UI (Core 1, SPI-locked)
 // ------------------------------------------------------------
+static int readBatteryPercent() {
+    uint32_t sumMv = 0;
+    for (int i = 0; i < 8; i++) {
+        sumMv += analogReadMilliVolts(PIN_BATT_ADC);
+    }
+    int vbatMv = (int)((sumMv / 8) * 2); // 1:1 voltage divider on ODROID-GO GPIO36
+    int pct = (vbatMv - 3500) * 100 / (4150 - 3500);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    return pct;
+}
+
 static void drawSpeakerIcon(int x, int y, int level, uint16_t col) {
-    tft.fillRect(x, y + 4, 4, 6, col);
-    tft.fillTriangle(x + 4, y + 4, x + 9, y, x + 9, y + 13, col);
+    // Speaker cone
+    tft.fillRect(x, y + 4, 3, 6, col);
+    tft.fillTriangle(x + 3, y + 4, x + 8, y, x + 8, y + 13, col);
     if (level == 0) {
-        tft.drawLine(x + 12, y + 4, x + 17, y + 9, COL_MUTED);
-        tft.drawLine(x + 17, y + 4, x + 12, y + 9, COL_MUTED);
+        // Muted X
+        tft.drawLine(x + 12, y + 4, x + 18, y + 10, COL_MUTED);
+        tft.drawLine(x + 18, y + 4, x + 12, y + 10, COL_MUTED);
     } else {
-        if (level >= 1) tft.drawFastVLine(x + 12, y + 5, 4, col);
-        if (level >= 2) tft.drawFastVLine(x + 15, y + 3, 8, col);
-        if (level >= 3) tft.drawFastVLine(x + 18, y + 1, 12, col);
+        // 5 granular stepped volume bars (levels 1..5)
+        for (int i = 0; i < 5; i++) {
+            uint16_t barCol = (i < level) ? COL_GOLD : COL_BORDER;
+            int bh = 3 + i * 2;
+            tft.fillRect(x + 12 + i * 5, y + 13 - bh, 3, bh, barCol);
+        }
     }
 }
 
 static void drawBrightnessIcon(int x, int y, int level, uint16_t col) {
-    tft.fillCircle(x + 5, y + 7, 3, col);
+    tft.fillCircle(x + 4, y + 7, 3, col);
     for (int i = 0; i < 3; i++) {
         uint16_t c = (i < level) ? COL_GOLD : COL_BORDER;
-        tft.fillRect(x + 12 + i * 5, y + 9 - i * 2, 3, 4 + i * 2, c);
+        tft.fillRect(x + 10 + i * 4, y + 9 - i * 2, 2, 4 + i * 2, c);
+    }
+}
+
+static void drawBatteryIcon(int x, int y, int pct) {
+    uint16_t fillCol = (pct > 40) ? COL_ACCENT : ((pct > 20) ? COL_GOLD : COL_BATT_LOW);
+    // Outer body + positive nub
+    tft.drawRoundRect(x, y + 1, 24, 12, 2, COL_MUTED);
+    tft.fillRect(x + 24, y + 4, 2, 6, COL_MUTED);
+    // Inner fill bar (0..20 px)
+    int w = (pct * 20 + 50) / 100;
+    if (w < 1 && pct > 0) w = 1;
+    if (w > 20) w = 20;
+    if (w > 0) {
+        tft.fillRect(x + 2, y + 3, w, 8, fillCol);
     }
 }
 
@@ -1048,9 +1100,10 @@ static void drawTopBarLocked() {
     tft.fillRoundRect(10, 4, 54, 24, 6, badgeCol);
     drawArabicCentered(s.isMeccan ? LBL_MAKKI : LBL_MADANI, 37, 16, COL_TEXT, badgeCol);
 
-    drawSourceBadge(188, 9);
-    drawSpeakerIcon(232, 9, soundLevel, soundLevel > 0 ? COL_TEXT : COL_MUTED);
-    drawBrightnessIcon(274, 9, brightnessIdx, COL_GOLD);
+    drawSourceBadge(118, 9);
+    drawSpeakerIcon(176, 9, soundLevel, soundLevel > 0 ? COL_TEXT : COL_MUTED);
+    drawBrightnessIcon(238, 9, brightnessIdx, COL_GOLD);
+    drawBatteryIcon(282, 9, batteryPct);
 }
 
 static void drawBottomPillsLocked() {
@@ -1201,6 +1254,11 @@ void setup() {
     sdReady = SD.begin(PIN_SD_CS);
     loadWifiConfig();
 
+    // Initial battery reading (GPIO 36 voltage divider)
+    analogSetPinAttenuation(PIN_BATT_ADC, ADC_11db);
+    batteryPct = readBatteryPercent();
+    lastBatteryRead = millis();
+
     // Draw UI immediately (<0.5s boot!) before Wi-Fi connects in the background
     drawUI();
 
@@ -1271,9 +1329,23 @@ void loop() {
         drawTopBar();
     }
 
-    // VOL: cycle gentle sound level (MUTE -> SOFT -> MED -> LOUD)
+    // Poll battery once every 30s (negligible <0.1ms cost, skips while actively streaming)
+    if (audioState != AUDIO_PLAYING && (millis() - lastBatteryRead) > 30000) {
+        lastBatteryRead = millis();
+        int newPct = readBatteryPercent();
+        if (abs(newPct - batteryPct) >= 3) {
+            batteryPct = newPct;
+            drawTopBar();
+        }
+    }
+
+    // VOL: cycle MUTE + 5 granular logarithmic volume levels (0..5)
     if (pVol) {
-        soundLevel = (soundLevel + 1) % 4;
+        soundLevel = (soundLevel + 1) % SOUND_LEVEL_COUNT;
+        if (gAudioOut) {
+            gAudioOut->SetGain(SOUND_GAINS[soundLevel]);
+        }
+        Serial.printf("[BTN] VOL -> level %d/%d (gain=%.2f)\n", soundLevel, SOUND_LEVEL_COUNT - 1, SOUND_GAINS[soundLevel]);
         drawTopBar();
     }
 
