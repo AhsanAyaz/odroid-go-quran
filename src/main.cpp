@@ -155,9 +155,16 @@ public:
         if (!i2sOn) return;
         if (paused) {
             gpio_set_level(GPIO_NUM_25, 0);
+            i2s_stop(I2S_NUM_0);
             i2s_zero_dma_buffer(I2S_NUM_0);
-        } else if (ampActive) {
-            gpio_set_level(GPIO_NUM_25, gainF2P6 > 0 ? 1 : 0);
+            dac_output_disable(DAC_CHANNEL_2);
+            Serial.println("[Audio] PAUSED");
+        } else {
+            dac_output_enable(DAC_CHANNEL_2);
+            i2s_set_dac_mode(I2S_DAC_CHANNEL_LEFT_EN);
+            reclaimAmpPin(ampActive && gainF2P6 > 0);
+            i2s_start(I2S_NUM_0);
+            Serial.println("[Audio] RESUMED");
         }
     }
 
@@ -198,6 +205,16 @@ public:
 
     bool ConsumeSample(int16_t sample[2]) override {
         if (!i2sOn || abortAudioFlag) return false;
+
+        // Immediately honor pause even mid-MP3-frame!
+        if (audioPaused) {
+            setPaused(true);
+            while (audioPaused && !abortAudioFlag) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
+            if (abortAudioFlag) return false;
+            setPaused(false);
+        }
 
         // Lazily unmute amp only once real PCM samples are flowing!
         if (!ampActive) {
@@ -478,13 +495,13 @@ private:
     File f;
 };
 
-// Debounced button edge tracking (Core 1)
+// Debounced button edge tracking (Core 1) — 100ms debounce for ODROID-GO silicone domes
 struct BtnState {
     bool prev = false;
     uint32_t lastChange = 0;
     bool pressed(bool raw) {
         uint32_t now = millis();
-        if (raw != prev && (now - lastChange) > 35) {
+        if (raw != prev && (now - lastChange) > 100) {
             prev = raw;
             lastChange = now;
             return raw;
@@ -1118,22 +1135,16 @@ static void drawUI() {
     tft.fillRoundRect(12, 38, 296, 148, 12, COL_CARD);
     tft.drawRoundRect(12, 38, 296, 148, 12, COL_BORDER);
 
-    // Big readable Surah Chapter Number (Font 6 = 48px bold digits) + Arabic "سُورَة"
+    // Big readable Surah Chapter Number (Font 6 = 48px bold digits), centered cleanly
     char numStr[8];
     snprintf(numStr, sizeof(numStr), "%d", s.number);
-    int numW = tft.textWidth(numStr, 6);
-    int gap = 10;
-    int totalHeaderW = numW + gap + LBL_SURAH.width;
-    int headerX = 160 - totalHeaderW / 2;
-
-    tft.setTextDatum(TL_DATUM);
+    tft.setTextDatum(TC_DATUM);
     tft.setTextColor(COL_GOLD, COL_CARD);
-    tft.drawString(numStr, headerX, 46, 6);
-    drawArabicBitmap(LBL_SURAH, headerX + numW + gap, 54, COL_MUTED, COL_CARD);
+    tft.drawString(numStr, 160, 46, 6);
 
     tft.drawFastHLine(36, 101, 248, COL_BORDER);
 
-    // Huge, crisp Mushaf Arabic Surah Name (with harakat)
+    // Huge, crisp Mushaf Arabic Surah Name (no "Surah" prefix)
     drawArabicCentered(s.nameBmp, 160, 143, COL_TEXT, COL_CARD);
 
     drawBottomPillsLocked();
@@ -1278,14 +1289,17 @@ void loop() {
         drawBottomPills();
     }
 
-    // A: Tap = Play / Pause / Resume; Hold (~0.7s) = Stop & reset to start
+    // A: Tap = Play / Pause / Resume (250ms cooldown); Hold (~0.7s) = Stop & reset to start
     static uint32_t aDownSince = 0;
+    static uint32_t aLastAction = 0;
     static bool aLongHandled = false;
     bool aRawDown = (digitalRead(PIN_BTN_A) == LOW);
-    if (pA) {
+    if (pA && (millis() - aLastAction) > 250) {
         aDownSince = millis();
+        aLastAction = aDownSince;
         aLongHandled = false;
         AudioState st = audioState;
+        Serial.printf("[BTN] A pressed (state=%d, playing=%d, cur=%d)\n", (int)st, (int)playingSurah, currentSurah);
         if (st == AUDIO_PLAYING && playingSurah == currentSurah) {
             audioPaused = true;
             audioState = AUDIO_PAUSED;
@@ -1306,6 +1320,7 @@ void loop() {
         }
     } else if (aRawDown && !aLongHandled && aDownSince > 0 && (millis() - aDownSince) > 700) {
         aLongHandled = true;
+        Serial.println("[BTN] A long-press -> STOP");
         if (audioState == AUDIO_PLAYING || audioState == AUDIO_PAUSED || audioState == AUDIO_CONNECTING) {
             requestStopAudio();
             audioState = AUDIO_IDLE;

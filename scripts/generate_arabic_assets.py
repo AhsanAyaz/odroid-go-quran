@@ -22,10 +22,16 @@ def normalize_arabic(s: str) -> str:
 
 
 def clean_surah_name(raw_name: str) -> str:
-    # Keep the full Mushaf header form "سُورَةُ ..." or strip?
-    # Keeping full "سُورَةُ ..." is 100% grammatically authentic Arabic and matches every Mushaf!
+    # Strip the "سُورَةُ " prefix so only the Surah name itself is displayed (bigger & cleaner!)
     s = raw_name.strip()
-    s = s.replace("\u0671", "\u0627")  # alif wasla -> alif (reads more clearly for a 5yo)
+    for prefix in ("سُورَةُ ", "سُورَة ", "سورة "):
+        if s.startswith(prefix):
+            s = s[len(prefix):].strip()
+            break
+    # Drop trailing genitive kasrah/tanwin-kasr that only existed due to "سُورَةُ" idafah
+    while s and s[-1] in ("\u0650", "\u064D"):
+        s = s[:-1]
+    s = s.replace("\u0671", "\u0627")  # alif wasla -> alif (clearer for a 5yo)
     s = s.replace("\u06e1", "\u0652")  # Quranic sukun -> standard sukun
     return s
 
@@ -82,7 +88,7 @@ def main():
     surah_imgs = []
     for s in data:
         ar_name = clean_surah_name(s["name"])
-        img = render_bitmap(ar_name, max_w=276, max_h=68, start_size=44)
+        img = render_bitmap(ar_name, max_w=276, max_h=72, start_size=54)
         surah_imgs.append((s, ar_name, img))
 
     ui_specs = [
