@@ -61,8 +61,9 @@ static constexpr float SOUND_GAINS[] = { 0.0f, 0.35f, 0.65f, 1.0f };
 static volatile int soundLevel = 1;
 
 // Shared state between Core 1 (UI/Buttons) and Core 0 (Audio/Wi-Fi)
-enum AudioState { AUDIO_IDLE = 0, AUDIO_CONNECTING = 1, AUDIO_PLAYING = 2, AUDIO_ERROR = 3 };
+enum AudioState { AUDIO_IDLE = 0, AUDIO_CONNECTING = 1, AUDIO_PLAYING = 2, AUDIO_PAUSED = 3, AUDIO_ERROR = 4 };
 static volatile AudioState audioState = AUDIO_IDLE;
+static volatile bool audioPaused = false;
 static volatile int playingSurah = -1;
 static volatile bool uiNeedsRedraw = false;
 static volatile bool uiTopBarDirty = false;
@@ -142,10 +143,22 @@ public:
 
     bool SetGain(float f) override {
         AudioOutput::SetGain(f);
-        if (i2sOn && ampActive) {
+        if (i2sOn && ampActive && !paused) {
             gpio_set_level(GPIO_NUM_25, gainF2P6 > 0 ? 1 : 0);
         }
         return true;
+    }
+
+    void setPaused(bool p) {
+        if (paused == p) return;
+        paused = p;
+        if (!i2sOn) return;
+        if (paused) {
+            gpio_set_level(GPIO_NUM_25, 0);
+            i2s_zero_dma_buffer(I2S_NUM_0);
+        } else if (ampActive) {
+            gpio_set_level(GPIO_NUM_25, gainF2P6 > 0 ? 1 : 0);
+        }
     }
 
     bool begin() override {
@@ -153,6 +166,7 @@ public:
         batchHead = 0;
         batchTail = 0;
         ampActive = false;
+        paused = false;
 
         // Keep amp strictly OFF until first PCM sample arrives
         reclaimAmpPin(false);
@@ -215,6 +229,7 @@ public:
         }
         // Mute amp first for pop-free stop
         ampActive = false;
+        paused = false;
         gpio_set_level(GPIO_NUM_25, 0);
         i2s_zero_dma_buffer(I2S_NUM_0);
         i2s_set_dac_mode(I2S_DAC_CHANNEL_DISABLE);
@@ -234,6 +249,7 @@ private:
     int batchTail = 0;
     bool i2sOn = false;
     bool ampActive = false;
+    bool paused = false;
 
     static void reclaimAmpPin(bool high) {
         dac_output_disable(DAC_CHANNEL_1);
@@ -648,11 +664,13 @@ static bool ensureWifiConnectedCore0() {
 static AudioOutputOdroidDAC* gAudioOut = nullptr;
 
 static void requestStopAudio() {
+    audioPaused = false;
     abortAudioFlag = true;
     pendingCmd = CMD_STOP;
 }
 
 static void requestPlaySurah(int surahIdx) {
+    audioPaused = false;
     abortAudioFlag = true;
     pendingSurahIdx = surahIdx;
     pendingCmd = CMD_PLAY;
@@ -812,18 +830,31 @@ static void audioTaskLoop(void*) {
             }
         }
 
-        // Pump MP3 decoding when playing
-        if (audioState == AUDIO_PLAYING && mp3) {
-            if (abortAudioFlag || !mp3->isRunning() || !mp3->loop()) {
+        // Pump MP3 decoding when playing, or sleep cleanly when paused
+        if ((audioState == AUDIO_PLAYING || audioState == AUDIO_PAUSED) && mp3) {
+            if (abortAudioFlag) {
                 cleanup();
                 abortAudioFlag = false;
+                audioPaused = false;
                 audioState = AUDIO_IDLE;
                 uiNeedsRedraw = true;
                 audioTaskIdle = true;
+            } else if (audioPaused) {
+                if (gAudioOut) gAudioOut->setPaused(true);
+                vTaskDelay(pdMS_TO_TICKS(25));
             } else {
-                // Keep HTTP buffer topped up opportunistically
-                if (buf) buf->loop();
-                taskYIELD();
+                if (gAudioOut) gAudioOut->setPaused(false);
+                if (!mp3->isRunning() || !mp3->loop()) {
+                    cleanup();
+                    abortAudioFlag = false;
+                    audioPaused = false;
+                    audioState = AUDIO_IDLE;
+                    uiNeedsRedraw = true;
+                    audioTaskIdle = true;
+                } else {
+                    if (buf) buf->loop();
+                    taskYIELD();
+                }
             }
         } else {
             // Monitor passive Wi-Fi state changes
@@ -1035,13 +1066,21 @@ static void drawBottomPillsLocked() {
         drawArabicCentered(LBL_SHOW_AYAT, lx + 86, ly + 19, COL_MUTED, COL_CARD);
     }
 
-    // --- Right Pill: Button A -> Play / Stop Mishary Alafasy ---
+    // --- Right Pill: Button A -> Play / Pause / Resume (Hold A to Stop) ---
     int rx = 164, ry = 194, rw = 144, rh = 38;
     if (st == AUDIO_PLAYING && playIdx == currentSurah) {
         tft.fillRoundRect(rx, ry, rw, rh, 10, COL_PLAY_BG);
         tft.drawRoundRect(rx, ry, rw, rh, 10, COL_GOLD);
-        tft.fillRect(rx + 14, ry + 13, 12, 12, COL_GOLD);
+        // Pause bars icon (tap A to pause)
+        tft.fillRect(rx + 14, ry + 12, 4, 14, COL_GOLD);
+        tft.fillRect(rx + 21, ry + 12, 4, 14, COL_GOLD);
         drawArabicCentered(LBL_PLAYING, rx + 84, ry + 19, COL_TEXT, COL_PLAY_BG);
+    } else if (st == AUDIO_PAUSED && playIdx == currentSurah) {
+        tft.fillRoundRect(rx, ry, rw, rh, 10, COL_CARD);
+        tft.drawRoundRect(rx, ry, rw, rh, 10, COL_GOLD);
+        // Play triangle icon (tap A to resume)
+        tft.fillTriangle(rx + 14, ry + 11, rx + 14, ry + 27, rx + 27, ry + 19, COL_GOLD);
+        drawArabicCentered(LBL_PAUSED, rx + 84, ry + 19, COL_GOLD, COL_CARD);
     } else if (st == AUDIO_CONNECTING && playIdx == currentSurah) {
         tft.fillRoundRect(rx, ry, rw, rh, 10, COL_WARN_BG);
         drawArabicCentered(LBL_CONNECTING, rx + rw / 2, ry + 19, COL_TEXT, COL_WARN_BG);
@@ -1239,10 +1278,23 @@ void loop() {
         drawBottomPills();
     }
 
-    // A: Play / Stop current Surah (Mishary Rashid Alafasy) — instant stop/switch!
+    // A: Tap = Play / Pause / Resume; Hold (~0.7s) = Stop & reset to start
+    static uint32_t aDownSince = 0;
+    static bool aLongHandled = false;
+    bool aRawDown = (digitalRead(PIN_BTN_A) == LOW);
     if (pA) {
+        aDownSince = millis();
+        aLongHandled = false;
         AudioState st = audioState;
-        if ((st == AUDIO_PLAYING || st == AUDIO_CONNECTING) && playingSurah == currentSurah) {
+        if (st == AUDIO_PLAYING && playingSurah == currentSurah) {
+            audioPaused = true;
+            audioState = AUDIO_PAUSED;
+            drawBottomPills();
+        } else if (st == AUDIO_PAUSED && playingSurah == currentSurah) {
+            audioPaused = false;
+            audioState = AUDIO_PLAYING;
+            drawBottomPills();
+        } else if (st == AUDIO_CONNECTING && playingSurah == currentSurah) {
             requestStopAudio();
             audioState = AUDIO_IDLE;
             drawBottomPills();
@@ -1252,6 +1304,16 @@ void loop() {
             playingSurah = currentSurah;
             drawBottomPills();
         }
+    } else if (aRawDown && !aLongHandled && aDownSince > 0 && (millis() - aDownSince) > 700) {
+        aLongHandled = true;
+        if (audioState == AUDIO_PLAYING || audioState == AUDIO_PAUSED || audioState == AUDIO_CONNECTING) {
+            requestStopAudio();
+            audioState = AUDIO_IDLE;
+            drawBottomPills();
+        }
+    } else if (!aRawDown) {
+        aDownSince = 0;
+        aLongHandled = false;
     }
 
     // D-Pad navigation: Up/Down = +/- 1 Surah, Left/Right = +/- 10 Surahs

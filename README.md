@@ -15,7 +15,7 @@ A calm, kid-friendly Quran Surah explorer & Mishary Rashid Alafasy audio player 
 | :--- | :--- |
 | **D-Pad Up / Down** | Previous / Next Surah (wraps `1` ↔ `114`) |
 | **D-Pad Left / Right** | Jump ±10 Surahs |
-| **`A`** | Play / Stop Mishary Rashid Alafasy |
+| **`A`** | Tap: Play / Pause / Resume Mishary Alafasy · Hold (~0.7s): Stop & restart |
 | **`B`** | Show / Hide number of verses (ayahs) |
 | **`MENU`** | Instant screen OFF / ON toggle (audio-only mode) |
 | **`SELECT`** | Cycle brightness (`OFF` → `DIM` → `LOW` → `MED`) |
