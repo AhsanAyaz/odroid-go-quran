@@ -7,12 +7,15 @@
 #include <Preferences.h>
 #include <TFT_eSPI.h>
 #include <driver/i2s.h>
+#include <driver/dac.h>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
 
 #include <AudioFileSourceSD.h>
 #include <AudioFileSourceHTTPStream.h>
 #include <AudioFileSourceBuffer.h>
 #include <AudioGeneratorMP3.h>
-#include <AudioOutputI2S.h>
+#include <AudioOutput.h>
 
 #include "arabic_assets.h"
 #include "wifi_config.h"
@@ -53,8 +56,8 @@ TFT_eSPI tft = TFT_eSPI();
 static constexpr uint8_t BRIGHTNESS_LEVELS[] = { 0, 14, 34, 78 };
 static int brightnessIdx = 1; // DIM by default
 
-// Sound levels: 0=MUTE, 1=SOFT, 2=MED, 3=LOUD (starts SOFT)
-static constexpr float SOUND_GAINS[] = { 0.0f, 0.22f, 0.45f, 0.75f };
+// Sound levels: 0=MUTE, 1=SOFT, 2=MED, 3=LOUD (starts SOFT; >=0.35 keeps 8-bit DAC clean)
+static constexpr float SOUND_GAINS[] = { 0.0f, 0.35f, 0.65f, 1.0f };
 static int soundLevel = 1;
 
 // App state
@@ -79,12 +82,163 @@ static String portalSavedSsid = "";
 static String portalSavedPass = "";
 static bool portalGotCreds = false;
 
+// ------------------------------------------------------------
+// ODROID-GO Dedicated Internal DAC Audio Output
+// ------------------------------------------------------------
+// Hardware wiring on ODROID-GO (PAM8304A Class-D amp):
+//   GPIO 26 (DAC2 / I2S_DAC_CHANNEL_LEFT_EN) -> amp IN+ (audio waveform)
+//   GPIO 25 (DAC1)                           -> amp /SD (shutdown/enable, active HIGH)
+// Standard ESP8266Audio AudioOutputI2S calls i2s_set_dac_mode(I2S_DAC_CHANNEL_BOTH_EN)
+// (which hijacks GPIO25 into RTC analog mode so digitalWrite cannot re-enable the amp)
+// and enables APLL (which causes buzzing on ESP32 rev1 internal DAC).
+class AudioOutputOdroidDAC : public AudioOutput {
+public:
+    AudioOutputOdroidDAC() {
+        hertz = 44100;
+        bps = 16;
+        channels = 2;
+        SetGain(0.35f);
+    }
+    ~AudioOutputOdroidDAC() override {
+        stop();
+    }
+
+    bool SetRate(int hz) override {
+        hertz = hz;
+        if (i2sOn && hz > 0) {
+            i2s_set_sample_rates(I2S_NUM_0, hz);
+        }
+        return true;
+    }
+
+    bool SetBitsPerSample(int bits) override {
+        if (bits != 16 && bits != 8) return false;
+        bps = bits;
+        return true;
+    }
+
+    bool SetChannels(int ch) override {
+        if (ch < 1 || ch > 2) return false;
+        channels = ch;
+        return true;
+    }
+
+    bool SetGain(float f) override {
+        AudioOutput::SetGain(f);
+        if (i2sOn) {
+            gpio_set_level(GPIO_NUM_25, gainF2P6 > 0 ? 1 : 0);
+        }
+        return true;
+    }
+
+    bool begin() override {
+        if (i2sOn) return true;
+        batchHead = 0;
+        batchTail = 0;
+
+        i2s_config_t cfg = {};
+        cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_DAC_BUILT_IN);
+        cfg.sample_rate = hertz ? hertz : 44100;
+        cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
+        cfg.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
+        cfg.communication_format = I2S_COMM_FORMAT_STAND_MSB;
+        cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+        cfg.dma_buf_count = 8;
+        cfg.dma_buf_len = 256;
+        cfg.use_apll = false; // Avoid ESP32 rev1 APLL buzzing on internal DAC
+        cfg.tx_desc_auto_clear = true;
+        cfg.fixed_mclk = 0;
+
+        if (i2s_driver_install(I2S_NUM_0, &cfg, 0, nullptr) != ESP_OK) {
+            return false;
+        }
+        i2s_set_pin(I2S_NUM_0, nullptr);
+        // Enable ONLY DAC2 (GPIO26); leave DAC1 (GPIO25) completely free for amp /SD
+        i2s_set_dac_mode(I2S_DAC_CHANNEL_LEFT_EN);
+        i2s_zero_dma_buffer(I2S_NUM_0);
+
+        // Explicitly reclaim GPIO25 from RTC/DAC domain and drive PAM8304A /SD HIGH
+        dac_output_disable(DAC_CHANNEL_1);
+        rtc_gpio_deinit(GPIO_NUM_25);
+        gpio_reset_pin(GPIO_NUM_25);
+        gpio_set_direction(GPIO_NUM_25, GPIO_MODE_OUTPUT);
+        gpio_set_level(GPIO_NUM_25, gainF2P6 > 0 ? 1 : 0);
+
+        i2sOn = true;
+        return true;
+    }
+
+    bool ConsumeSample(int16_t sample[2]) override {
+        if (!i2sOn) return false;
+
+        // Flush pending batch first if full
+        if (batchTail >= BATCH_LEN) {
+            if (!flushBatchNonBlock()) return false;
+        }
+
+        int16_t ms[2] = { sample[0], sample[1] };
+        MakeSampleStereo16(ms);
+        int16_t mono = (int16_t)(((int32_t)ms[LEFTCHANNEL] + (int32_t)ms[RIGHTCHANNEL]) >> 1);
+        int16_t amp  = Amplify(mono);
+        // ESP32 built-in 8-bit DAC takes unsigned 16-bit (upper 8 bits), midscale = 0x8000
+        uint16_t u = (uint16_t)((int32_t)amp + 32768);
+        batch[batchTail++] = ((uint32_t)u << 16) | (uint32_t)u;
+
+        if (batchTail >= BATCH_LEN) {
+            flushBatchNonBlock();
+        }
+        return true;
+    }
+
+    bool stop() override {
+        if (!i2sOn) return false;
+        // Mute PAM8304A amp first to prevent speaker pop
+        gpio_set_level(GPIO_NUM_25, 0);
+        i2s_zero_dma_buffer(I2S_NUM_0);
+        i2s_set_dac_mode(I2S_DAC_CHANNEL_DISABLE);
+        dac_output_disable(DAC_CHANNEL_2);
+        i2s_driver_uninstall(I2S_NUM_0);
+        i2sOn = false;
+        batchHead = 0;
+        batchTail = 0;
+        return true;
+    }
+
+private:
+    static constexpr int BATCH_LEN = 64;
+    uint32_t batch[BATCH_LEN];
+    int batchHead = 0;
+    int batchTail = 0;
+    bool i2sOn = false;
+
+    bool flushBatchNonBlock() {
+        int remaining = batchTail - batchHead;
+        if (remaining <= 0) {
+            batchHead = 0;
+            batchTail = 0;
+            return true;
+        }
+        size_t written = 0;
+        i2s_write(I2S_NUM_0, &batch[batchHead], remaining * sizeof(uint32_t), &written, 0);
+        int words = written / sizeof(uint32_t);
+        batchHead += words;
+        if (batchHead >= batchTail) {
+            batchHead = 0;
+            batchTail = 0;
+            return true;
+        }
+        return false;
+    }
+};
+
 // Audio objects
 static AudioFileSource*       audioSrc = nullptr;
 static AudioFileSourceBuffer* audioBuf = nullptr;
+static void*                  audioBufMem = nullptr;
 static AudioGeneratorMP3*     mp3Gen   = nullptr;
-static AudioOutputI2S*        mp3Out   = nullptr;
+static AudioOutputOdroidDAC*  mp3Out   = nullptr;
 static int playingSurah = -1;
+static uint32_t lastInputPoll = 0;
 
 // Line buffer for fast RGB565 anti-aliased Arabic bitmap rendering
 static uint16_t lineBuf[320];
@@ -332,6 +486,10 @@ static void stopAudio() {
         delete audioBuf;
         audioBuf = nullptr;
     }
+    if (audioBufMem) {
+        free(audioBufMem);
+        audioBufMem = nullptr;
+    }
     if (audioSrc) {
         delete audioSrc;
         audioSrc = nullptr;
@@ -340,8 +498,11 @@ static void stopAudio() {
         delete mp3Out;
         mp3Out = nullptr;
     }
-    pinMode(PIN_SPK_EN, OUTPUT);
-    digitalWrite(PIN_SPK_EN, LOW);
+    dac_output_disable(DAC_CHANNEL_1);
+    rtc_gpio_deinit(GPIO_NUM_25);
+    gpio_reset_pin(GPIO_NUM_25);
+    gpio_set_direction(GPIO_NUM_25, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_25, 0);
     audioState = AUDIO_IDLE;
     playingSurah = -1;
 }
@@ -428,26 +589,31 @@ static void startSurahAudio(int surahIdx) {
             drawUI();
             return;
         }
+        WiFi.setSleep(false); // Prevent Wi-Fi DTIM sleep stalls during MP3 streaming
         char url[128];
         snprintf(url, sizeof(url), ALAFASY_URL_FMT, s.number);
         auto* httpSrc = new AudioFileSourceHTTPStream(url);
+        httpSrc->SetReconnect(3, 500);
         audioSrc = httpSrc;
-        // 16 KB RAM buffer smooths Wi-Fi jitter
-        audioBuf = new AudioFileSourceBuffer(audioSrc, 16384);
+        // Prefer 32 KB buffer in ODROID-GO's 4 MB PSRAM for glitch-free streaming
+        uint32_t bufBytes = 32768;
+        audioBufMem = ps_malloc(bufBytes);
+        if (!audioBufMem) {
+            bufBytes = 16384;
+            audioBufMem = malloc(bufBytes);
+        }
+        if (audioBufMem) {
+            audioBuf = new AudioFileSourceBuffer(audioSrc, audioBufMem, bufBytes);
+        }
     }
 
-    mp3Out = new AudioOutputI2S(0, AudioOutputI2S::INTERNAL_DAC);
-    mp3Out->SetOutputModeMono(true);
+    mp3Out = new AudioOutputOdroidDAC();
     mp3Out->SetGain(SOUND_GAINS[soundLevel]);
 
     mp3Gen = new AudioGeneratorMP3();
     AudioFileSource* feed = audioBuf ? static_cast<AudioFileSource*>(audioBuf) : audioSrc;
 
     if (mp3Gen->begin(feed, mp3Out)) {
-        // Drive ONLY DAC2 (GPIO26) so GPIO25 stays dedicated as speaker amp enable
-        i2s_set_dac_mode(I2S_DAC_CHANNEL_LEFT_EN);
-        pinMode(PIN_SPK_EN, OUTPUT);
-        digitalWrite(PIN_SPK_EN, soundLevel > 0 ? HIGH : LOW);
         audioState = AUDIO_PLAYING;
         playingSurah = surahIdx;
     } else {
@@ -688,18 +854,29 @@ void loop() {
         return;
     }
 
-    // Keep MP3 audio streaming smoothly
+    // Keep MP3 audio streaming smoothly (decode several frames per pass)
     if (audioState == AUDIO_PLAYING && mp3Gen) {
-        if (mp3Gen->isRunning()) {
-            if (!mp3Gen->loop()) {
+        for (int i = 0; i < 6; i++) {
+            if (mp3Gen->isRunning()) {
+                if (!mp3Gen->loop()) {
+                    stopAudio();
+                    drawBottomPills();
+                    break;
+                }
+            } else {
                 stopAudio();
                 drawBottomPills();
+                break;
             }
-        } else {
-            stopAudio();
-            drawBottomPills();
         }
     }
+
+    // Throttle button & analog D-pad polling during playback to prevent ADC1/I2S jitter
+    uint32_t nowMs = millis();
+    if (audioState == AUDIO_PLAYING && (nowMs - lastInputPoll) < 25) {
+        return;
+    }
+    lastInputPoll = nowMs;
 
     // Update top bar if Wi-Fi connection status changes
     bool nowWifi = (WiFi.status() == WL_CONNECTED);
@@ -741,7 +918,6 @@ void loop() {
         soundLevel = (soundLevel + 1) % 4;
         if (audioState == AUDIO_PLAYING && mp3Out) {
             mp3Out->SetGain(SOUND_GAINS[soundLevel]);
-            digitalWrite(PIN_SPK_EN, soundLevel > 0 ? HIGH : LOW);
         }
         drawTopBar();
     }
