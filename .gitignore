@@ -1,0 +1,9 @@
+.pio/
+.vscode/
+backup/
+surahs/
+include/wifi_secrets.h
+assets/Amiri-Bold.ttf
+assets/preview.png
+__pycache__/
+*.pyc
