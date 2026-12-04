@@ -89,7 +89,7 @@ static SemaphoreHandle_t spiMutex = nullptr;
 
 // UI-only state (Core 1)
 static int currentSurah = 0; // 0..113
-static bool showAyahs = false;
+static bool showAyahs = true;
 static uint32_t errorClearAt = 0;
 
 // Wi-Fi config (loaded from NVS Preferences -> /wifi.txt on SD -> wifi_config.h)
@@ -1111,19 +1111,18 @@ static void drawBottomPillsLocked() {
     AudioState st = audioState;
     int playIdx = playingSurah;
 
-    // --- Left Pill: Button B -> Reveal / Hide Verse Count ---
+    // --- Left Pill: Verse Count (shown by default; B optionally hides/shows) ---
     int lx = 12, ly = 194, lw = 144, lh = 38;
     if (showAyahs) {
         tft.fillRoundRect(lx, ly, lw, lh, 10, COL_ACCENT);
-        drawKeyBadge(lx + 18, ly + 19, "B", COL_GOLD, COL_ACCENT);
 
         char numStr[8];
         snprintf(numStr, sizeof(numStr), "%d", s.ayahs);
         const ArBitmap& unitBmp = (s.ayahs <= 10) ? LBL_AYAT_PLUR : LBL_AYAT_SING;
         int numW = tft.textWidth(numStr, 4);
-        int gap = 6;
+        int gap = 8;
         int totalW = numW + gap + unitBmp.width;
-        int startX = lx + 30 + ((lw - 34) - totalW) / 2;
+        int startX = lx + (lw - totalW) / 2;
 
         tft.setTextDatum(ML_DATUM);
         tft.setTextColor(COL_TEXT, COL_ACCENT);
@@ -1420,7 +1419,6 @@ void loop() {
         } else if (moveX) {
             currentSurah = (currentSurah + jx * 10 + 114) % 114;
         }
-        showAyahs = false;
         drawUI();
     }
 
