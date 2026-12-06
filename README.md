@@ -6,9 +6,9 @@ A calm, kid-friendly Quran Surah explorer & Mishary Rashid Alafasy audio player 
 - **All 114 Surahs in Mushaf-style Arabic** (with harakat/tashkeel), pre-rendered as 4-bit anti-aliased bitmaps from **Amiri-Bold** (`include/arabic_assets.h`).
 - **Large Surah chapter numbers** (`1`–`114`) with Makki/Madani Arabic badges.
 - **Always-visible verse count** (`آيَات` / `آيَة`), optionally toggleable with **`B`**.
-- **Mishary Rashid Alafasy recitation playback (`A`)** — plays offline from a FAT32 microSD card (`/surahs/001.mp3` … `/surahs/114.mp3`), falling back to 128 kbps Wi-Fi streaming.
-- **On-device Wi-Fi setup (`START`)** — spins up a `Quran-GO-Setup` captive portal (`http://192.168.4.1`) to pick any 2.4 GHz network and save it to NVS flash.
-- **Low-glare dark UI & dim default brightness** — speaker amp stays powered off when idle (zero hiss).
+- **Mishary Rashid Alafasy recitation playback (`A`):** Plays offline from a FAT32 microSD card (`/surahs/001.mp3` .. `/surahs/114.mp3`), falling back to 128 kbps Wi-Fi streaming.
+- **On-device Wi-Fi setup (`START`):** Spins up a `Quran-GO-Setup` captive portal (`http://192.168.4.1`) to pick any 2.4 GHz network and save it to NVS flash.
+- **Low-glare dark UI & dim default brightness:** Speaker amp stays powered off when idle (zero hiss).
 
 ## Controls
 | Button | Action |

@@ -5,7 +5,8 @@
 
 set -euo pipefail
 
-DEST="${1:-/home/ahsan/odroid-go-quran/surahs}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEST="${1:-${SCRIPT_DIR}/../surahs}"
 mkdir -p "$DEST"
 
 echo "Downloading Mishary Rashid Alafasy (114 Surahs) to: $DEST"

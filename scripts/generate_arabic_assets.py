@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = Path("/home/ahsan/odroid-go-quran")
+ROOT = Path(__file__).resolve().parent.parent
 FONT_PATH = ROOT / "assets" / "Amiri-Bold.ttf"
 API_JSON = ROOT / "assets" / "surahs_api.json"
 OUT_HEADER = ROOT / "include" / "arabic_assets.h"
